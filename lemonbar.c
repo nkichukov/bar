@@ -850,15 +850,24 @@ monitor_new (int x, int y, int width, int height, char *name)
     ret->next = ret->prev = NULL;
     ret->window = xcb_generate_id(c);
 
-    int depth = (visual == scr->root_visual) ? XCB_COPY_FROM_PARENT : 32;
-    xcb_create_window(c, depth, ret->window, scr->root,
+    int depth = (visual == scr->root_visual) ? scr->root_depth : 32;
+    xcb_void_cookie_t win_cookie = xcb_create_window(c, depth, ret->window, scr->root,
             ret->x, ret->y, width, bh, 0,
             XCB_WINDOW_CLASS_INPUT_OUTPUT, visual,
             XCB_CW_BACK_PIXEL | XCB_CW_BORDER_PIXEL | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK | XCB_CW_COLORMAP,
             (const uint32_t []){ bgc.v, bgc.v, dock, XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_BUTTON_PRESS, colormap });
 
+    if (xcb_request_check(c, win_cookie)) {
+        fprintf(stderr, "Failed to create window\n");
+        exit(EXIT_FAILURE);
+    }
+
     ret->pixmap = xcb_generate_id(c);
-    xcb_create_pixmap(c, depth, ret->pixmap, ret->window, width, bh);
+    xcb_void_cookie_t pix_cookie = xcb_create_pixmap(c, depth, ret->pixmap, ret->window, width, bh);
+    if (xcb_request_check(c, pix_cookie)) {
+        fprintf(stderr, "Failed to create pixmap\n");
+        exit(EXIT_FAILURE);
+    }
 
     return ret;
 }
@@ -1130,10 +1139,13 @@ get_visual (void)
 
     // Try to find a RGBA visual
     while (iter.rem) {
-        xcb_visualtype_t *vis = xcb_depth_visuals(iter.data);
-
-        if (iter.data->depth == 32)
-            return vis->visual_id;
+        if (iter.data->depth == 32) {
+            int visuals_len = xcb_depth_visuals_length(iter.data);
+            if (visuals_len > 0) {
+                xcb_visualtype_t *vis = xcb_depth_visuals(iter.data);
+                return vis->visual_id;
+            }
+        }
 
         xcb_depth_next(&iter);
     }
@@ -1314,11 +1326,12 @@ init (char *wm_name)
     // Make the bar visible and clear the pixmap
     for (monitor_t *mon = monhead; mon; mon = mon->next) {
         fill_rect(mon->pixmap, gc[GC_CLEAR], 0, 0, mon->width, bh);
-        xcb_map_window(c, mon->window);
 
         // Make sure that the window really gets in the place it's supposed to be
         // Some WM such as Openbox need this
-        xcb_configure_window(c, mon->window, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_STACK_MODE, (const uint32_t []){ mon->x, mon->y, XCB_STACK_MODE_BELOW });
+        xcb_configure_window(c, mon->window, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, (const uint32_t []){ mon->x, mon->y });
+
+        xcb_map_window(c, mon->window);
 
         // Set the WM_NAME atom to the user specified value
         if (wm_name)
@@ -1469,10 +1482,6 @@ main (int argc, char **argv)
             break;
 
         if (poll(pollin, 2, -1) > 0) {
-            if (pollin[0].revents & POLLHUP) {      // No more data...
-                if (permanent) pollin[0].fd = -1;   // ...null the fd and continue polling :D
-                else break;                         // ...bail out
-            }
             if (pollin[0].revents & POLLIN) { // New input, process it
                 while (true) {
                     ssize_t r = read(STDIN_FILENO, input + input_offset,
@@ -1513,6 +1522,12 @@ main (int argc, char **argv)
                         input_offset = 0;
                     }
                 }
+            }
+            if (pollin[0].revents & POLLHUP) {      // No more data...
+                if (permanent)
+                    pollin[0].fd = -1;   // ...null the fd and continue polling :D
+                else if (!redraw)
+                    break;                         // ...bail out (unless there's a pending redraw)
             }
             if (pollin[1].revents & POLLIN) { // The event comes from the Xorg server
                 while ((ev = xcb_poll_for_event(c))) {
