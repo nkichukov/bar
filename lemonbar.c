@@ -10,6 +10,8 @@
 #include <unistd.h>
 #include <errno.h>
 #include <assert.h>
+#include <time.h>
+#include <sys/time.h>
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>
 #if WITH_XINERAMA
@@ -17,6 +19,17 @@
 #endif
 #include <xcb/randr.h>
 #include "utils.h"
+
+extern int verbose;
+#define DEBUG_LOG(fmt, ...) do { \
+    if (!verbose) break; \
+    struct timeval _tv; \
+    gettimeofday(&_tv, NULL); \
+    struct tm _tm; \
+    localtime_r(&_tv.tv_sec, &_tm); \
+    fprintf(stderr, "[DBG %02d:%02d:%02d.%06ld] " fmt "\n", \
+        _tm.tm_hour, _tm.tm_min, _tm.tm_sec, (long)_tv.tv_usec, ##__VA_ARGS__); \
+} while (0)
 
 // Here be dragons
 
@@ -105,6 +118,47 @@ static const rgba_t WHITE = (rgba_t){ .r = 255, .g = 255, .b = 255, .a = 255 };
 
 static int num_outputs = 0;
 static char **output_names = NULL;
+int verbose = 0;
+
+// Extract value from [KEY:VALUE] pattern in text.
+// Returns a pointer to the value (within the original string) or NULL if not found.
+// The value is NOT null-terminated; length is stored in *len.
+static char *
+extract_tag_value (const char *text, const char *key, int *len)
+{
+    const char *p = text;
+    size_t key_len = strlen(key);
+
+    while ((p = strstr(p, "["))) {
+        p++; // skip '['
+        if (!strncmp(p, key, key_len) && p[key_len] == ':') {
+            const char *val = p + key_len + 1;
+            const char *end = strchr(val, ']');
+            if (end) {
+                *len = (int)(end - val);
+                return (char *)val;
+            }
+        }
+    }
+    return NULL;
+}
+
+// Check if line should be rendered: CS:<screen> must equal Scr:<screen>.
+// Returns true if the line passes the filter (or if no CS/Scr tags are found).
+static bool
+line_passes_filter (const char *text)
+{
+    int cs_len = 0, scr_len = 0;
+    char *cs_val = extract_tag_value(text, "CS", &cs_len);
+    char *scr_val = extract_tag_value(text, "Scr", &scr_len);
+
+    // If both tags are present, they must match.
+    if (cs_val && scr_val)
+        return (cs_len == scr_len && !strncmp(cs_val, scr_val, cs_len));
+
+    // If only one tag is present or neither, pass through.
+    return true;
+}
 
 void
 update_gc (void)
@@ -1419,11 +1473,11 @@ main (int argc, char **argv)
     // Connect to the Xserver and initialize scr
     xconn();
 
-    while ((ch = getopt(argc, argv, "hg:o:bdf:a:pu:B:F:U:n:")) != -1) {
+    while ((ch = getopt(argc, argv, "hg:o:bdf:a:pu:B:F:U:n:v")) != -1) {
         switch (ch) {
             case 'h':
                 printf ("lemonbar version %s\n", VERSION);
-                printf ("usage: %s [-h | -g | -o | -b | -d | -f | -p | -n | -u | -B | -F]\n"
+                printf ("usage: %s [-h | -g | -o | -b | -d | -f | -p | -n | -u | -B | -F | -v]\n"
                         "\t-h Show this help\n"
                         "\t-g Set the bar geometry {width}x{height}+{xoffset}+{yoffset}\n"
                         "\t-o Add randr output by name\n"
@@ -1434,7 +1488,8 @@ main (int argc, char **argv)
                         "\t-n Set the WM_NAME atom to the specified value for this bar\n"
                         "\t-u Set the underline/overline height in pixels\n"
                         "\t-B Set background color in #AARRGGBB\n"
-                        "\t-F Set foreground color in #AARRGGBB\n", argv[0]);
+                        "\t-F Set foreground color in #AARRGGBB\n"
+                        "\t-v Enable verbose (debug) logging\n", argv[0]);
                 exit (EXIT_SUCCESS);
             case 'g': (void)parse_geometry_string(optarg, geom_v); break;
             case 'o': (void)parse_output_string(optarg); break;
@@ -1447,6 +1502,7 @@ main (int argc, char **argv)
             case 'B': dbgc = bgc = parse_color(optarg, NULL, BLACK); break;
             case 'F': dfgc = fgc = parse_color(optarg, NULL, WHITE); break;
             case 'U': dugc = ugc = parse_color(optarg, NULL, fgc); break;
+            case 'v': verbose = 1; break;
         }
     }
 
@@ -1482,11 +1538,18 @@ main (int argc, char **argv)
             break;
 
         if (poll(pollin, 2, -1) > 0) {
+            if (pollin[0].revents != 0)
+                DEBUG_LOG("poll() returned: stdin_revents=0x%x x11_revents=0x%x", pollin[0].revents, pollin[1].revents);
             if (pollin[0].revents & POLLIN) { // New input, process it
+                DEBUG_LOG("POLLIN on stdin, entering read loop");
                 while (true) {
                     ssize_t r = read(STDIN_FILENO, input + input_offset,
                             sizeof(input) - input_offset);
-                    if (r == 0) break;
+                    DEBUG_LOG("read() returned %zd, errno=%d, offset=%zu", r, errno, input_offset);
+                    if (r == 0) {
+                        DEBUG_LOG("EOF received on stdin");
+                        break;
+                    }
                     if (r < 0) {
                         if (errno == EINTR) continue;
                         exit(EXIT_FAILURE);
@@ -1499,16 +1562,28 @@ main (int argc, char **argv)
                     char *last_nl = memrchr(input, '\n', input_end - input);
 
                     if (last_nl) {
-                        char *prev_nl = (last_nl != input) ?
-                                memrchr(input, '\n', last_nl - 1 - input) : NULL;
-                        char *begin = prev_nl? prev_nl + 1: input;
+                        // Process ALL complete lines in the buffer.
+                        char *line_start = input;
+                        char *p = input;
+                        while (p < last_nl) {
+                            char *nl = memchr(p, '\n', last_nl - p + 1);
+                            if (!nl) break;
 
-                        *last_nl = '\0';
+                            *nl = '\0';
 
-                        parse(begin);
-                        redraw = true;
+                            if (!line_passes_filter(line_start)) {
+                                DEBUG_LOG("Filtered out (CS != Scr): %s", line_start);
+                            } else {
+                                DEBUG_LOG("PARSING LINE: %s", line_start);
+                                parse(line_start);
+                                redraw = true;
+                            }
 
-                        // Move the unparsed part back to the beginning.
+                            line_start = nl + 1;
+                            p = line_start;
+                        }
+
+                        // Move the remaining incomplete data back to the beginning.
                         const size_t remaining = input_end - (last_nl + 1);
                         if (remaining != 0) memmove(input, last_nl + 1, remaining);
                         input_offset = remaining;
@@ -1516,20 +1591,26 @@ main (int argc, char **argv)
                         break;
                     }
 
+                    DEBUG_LOG("no newline found yet, offset=%zu, buf_full=%d", input_offset, (int)(sizeof(input) == input_offset));
+
                     // The input buffer is full and we haven't seen a newline
                     // yet, discard everything and start from zero.
                     if (sizeof(input) == input_offset) {
+                        DEBUG_LOG("buffer full, discarding");
                         input_offset = 0;
                     }
                 }
             }
             if (pollin[0].revents & POLLHUP) {      // No more data...
+                DEBUG_LOG("POLLHUP on stdin, permanent=%d, redraw=%d", permanent, redraw);
                 if (permanent)
                     pollin[0].fd = -1;   // ...null the fd and continue polling :D
                 else if (!redraw)
                     break;                         // ...bail out (unless there's a pending redraw)
             }
             if (pollin[1].revents & POLLIN) { // The event comes from the Xorg server
+                if (pollin[0].revents != 0)
+                    DEBUG_LOG("POLLIN on X11, polling events");
                 while ((ev = xcb_poll_for_event(c))) {
                     expose_ev = (xcb_expose_event_t *)ev;
 
@@ -1557,6 +1638,7 @@ main (int argc, char **argv)
         }
 
         if (redraw) { // Copy our temporary pixmap onto the window
+            DEBUG_LOG("redrawing");
             for (monitor_t *mon = monhead; mon; mon = mon->next) {
                 xcb_copy_area(c, mon->pixmap, mon->window, gc[GC_DRAW], 0, 0, 0, 0, mon->width, bh);
             }
